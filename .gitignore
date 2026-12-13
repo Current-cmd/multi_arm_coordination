@@ -4,3 +4,4 @@ log/
 recordings/
 __pycache__/
 *.pyc
+CLAUDE.md
