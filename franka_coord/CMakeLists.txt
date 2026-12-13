@@ -1,252 +1,113 @@
-cmake_minimum_required(VERSION 2.8.3)
-project(franka_coord)
+cmake_minimum_required(VERSION 3.16)
+project(franka_coord LANGUAGES CXX)
 
-## Compile as C++11, supported in ROS Kinetic and newer
-# add_compile_options(-std=c++11)
+if(NOT CMAKE_CXX_STANDARD)
+  set(CMAKE_CXX_STANDARD 17)
+endif()
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE RelWithDebInfo)
+endif()
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  add_compile_options(-Wall -Wextra -Werror=return-type)
+endif()
 
-## Find catkin macros and libraries
-## if COMPONENTS list like find_package(catkin REQUIRED COMPONENTS xyz)
-## is used, also find other catkin packages
-find_package(catkin REQUIRED COMPONENTS
-  roscpp
-  std_msgs
-  message_generation
-  moveit_core
-  moveit_ros_planning_interface
-  Franka REQUIRED
-  Eigen3 REQUIRED
+# Real-robot (libfranka) nodes: src/*_rm*.cpp, src/read_state_r1.cpp, src/motion_generation_franka.cpp
+option(FRANKA_COORD_BUILD_REAL_ROBOT "Build the libfranka real-robot nodes" OFF)
+if(FRANKA_COORD_BUILD_REAL_ROBOT)
+  message(FATAL_ERROR
+    "FRANKA_COORD_BUILD_REAL_ROBOT=ON is not supported yet: the real-robot sources "
+    "(src/*_rm*.cpp, src/read_state_r1.cpp, src/motion_generation_franka.cpp) are still ROS 1 code. "
+    "Reconfigure with -DFRANKA_COORD_BUILD_REAL_ROBOT=OFF.")
+endif()
 
-)
+find_package(ament_cmake REQUIRED)
+find_package(ament_cmake_python REQUIRED)
+find_package(rclcpp REQUIRED)
+find_package(builtin_interfaces REQUIRED)
+find_package(std_msgs REQUIRED)
+find_package(sensor_msgs REQUIRED)
+find_package(geometry_msgs REQUIRED)
+find_package(visualization_msgs REQUIRED)
+find_package(tf2_ros REQUIRED)
+find_package(moveit_core REQUIRED)
+find_package(moveit_ros_planning REQUIRED)
+find_package(geometric_shapes REQUIRED)
+find_package(franka_coord_interfaces REQUIRED)
+find_package(Eigen3 REQUIRED NO_MODULE)
 
-## System dependencies are found with CMake's conventions
-# find_package(Boost REQUIRED COMPONENTS system)
+# ---- internal static libraries ----
+# Trajectory math only (no ROS, no libfranka).
+# FRANKA_COORD_WITH_LIBFRANKA changes MotionGeneration's layout; it may ONLY be set here, PUBLIC,
+# so every translation unit sees the same class (ODR). When the real-robot path is ported:
+#   target_sources(motion_generation PRIVATE src/motion_generation_franka.cpp)
+#   target_compile_definitions(motion_generation PUBLIC FRANKA_COORD_WITH_LIBFRANKA)
+add_library(motion_generation STATIC src/motion_generation.cpp)
+target_include_directories(motion_generation PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+target_link_libraries(motion_generation PUBLIC Eigen3::Eigen)
 
+# Arm geometry (segment distance, FK helper), exact mesh collision checking, pairwise analysis.
+add_library(coord_geometry STATIC src/coord_geometry.cpp src/pair_core.cpp src/mesh_collision.cpp)
+target_include_directories(coord_geometry PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+target_link_libraries(coord_geometry PUBLIC
+  motion_generation
+  moveit_core::moveit_robot_model
+  moveit_core::moveit_robot_state
+  moveit_core::moveit_collision_detection
+  moveit_core::moveit_collision_detection_fcl
+  geometric_shapes::geometric_shapes
+  Eigen3::Eigen)
 
-## Uncomment this if the package has a setup.py. This macro ensures
-## modules and global scripts declared therein get installed
-## See http://ros.org/doc/api/catkin/html/user_guide/setup_dot_py.html
-# catkin_python_setup()
+# ---- executables ----
+function(franka_coord_add_node name)
+  cmake_parse_arguments(ARG "" "" "LIBS" ${ARGN})
+  add_executable(${name} src/${name}.cpp)
+  target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(${name} PRIVATE rclcpp::rclcpp ${franka_coord_interfaces_TARGETS} ${ARG_LIBS})
+  install(TARGETS ${name} RUNTIME DESTINATION lib/${PROJECT_NAME})
+endfunction()
 
-################################################
-## Declare ROS messages, services and actions ##
-################################################
+set(FRANKA_COORD_MOVEIT_LIBS
+  coord_geometry
+  moveit_core::moveit_robot_model
+  moveit_core::moveit_robot_state
+  moveit_ros_planning::moveit_robot_model_loader)
 
-## To declare and build messages, services or actions from within this
-## package, follow these steps:
-## * Let MSG_DEP_SET be the set of packages whose message types you use in
-##   your messages/services/actions (e.g. std_msgs, actionlib_msgs, ...).
-## * In the file package.xml:
-##   * add a build_depend tag for "message_generation"
-##   * add a build_depend and a exec_depend tag for each package in MSG_DEP_SET
-##   * If MSG_DEP_SET isn't empty the following dependency has been pulled in
-##     but can be declared for certainty nonetheless:
-##     * add a exec_depend tag for "message_runtime"
-## * In this file (CMakeLists.txt):
-##   * add "message_generation" and every package in MSG_DEP_SET to
-##     find_package(catkin REQUIRED COMPONENTS ...)
-##   * add "message_runtime" and every package in MSG_DEP_SET to
-##     catkin_package(CATKIN_DEPENDS ...)
-##   * uncomment the add_*_files sections below as needed
-##     and list every .msg/.srv/.action file to be processed
-##   * uncomment the generate_messages entry below
-##   * add every package in MSG_DEP_SET to generate_messages(DEPENDENCIES ...)
+franka_coord_add_node(read_state_simu   LIBS ${sensor_msgs_TARGETS})
+franka_coord_add_node(control_offline   LIBS motion_generation ${sensor_msgs_TARGETS} ${builtin_interfaces_TARGETS})
+franka_coord_add_node(control_online    LIBS motion_generation ${sensor_msgs_TARGETS} ${builtin_interfaces_TARGETS})
+franka_coord_add_node(coord_offline_all LIBS Eigen3::Eigen ${builtin_interfaces_TARGETS})
+franka_coord_add_node(coord_online_all  LIBS Eigen3::Eigen ${builtin_interfaces_TARGETS})
+franka_coord_add_node(give_goal_nr)
+franka_coord_add_node(goal_sequencer LIBS ${sensor_msgs_TARGETS})
+franka_coord_add_node(coord_offline_two_simu LIBS ${FRANKA_COORD_MOVEIT_LIBS} ${sensor_msgs_TARGETS})
+franka_coord_add_node(coord_online_two_simu  LIBS ${FRANKA_COORD_MOVEIT_LIBS} ${sensor_msgs_TARGETS})
+franka_coord_add_node(sim_visualizer
+  LIBS ${FRANKA_COORD_MOVEIT_LIBS}
+       ${sensor_msgs_TARGETS} ${std_msgs_TARGETS} ${geometry_msgs_TARGETS}
+       ${visualization_msgs_TARGETS} tf2_ros::tf2_ros)
 
-## Generate messages in the 'msg' folder
-add_message_files(
-  FILES
-  CoordTraj.msg
-  TrajPara.msg
-)
+# ---- launch ----
+ament_python_install_package(franka_coord_launch)
+install(DIRECTORY launch/ DESTINATION share/${PROJECT_NAME}/launch PATTERN "ros1" EXCLUDE)
 
-## Generate services in the 'srv' folder
-add_service_files(
-  FILES
-  CoordTwoTrajs.srv
-  GiveGoal.srv
-  ReadState.srv
-  SendTrajPara.srv
-  SendTwoTrajs.srv
-)
+# ---- tests (no ament_lint_auto: legacy code) ----
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_motion_generation test/test_motion_generation.cpp)
+  target_link_libraries(test_motion_generation motion_generation)
+  ament_add_gtest(test_coord_geometry test/test_coord_geometry.cpp)
+  target_link_libraries(test_coord_geometry coord_geometry)
 
-## Generate actions in the 'action' folder
-# add_action_files(
-#   FILES
-#   Action1.action
-#   Action2.action
-# )
+  find_package(launch_testing_ament_cmake REQUIRED)
+  foreach(m offline online)
+    add_launch_test(test/test_sim.launch.py
+      TARGET test_sim_${m}
+      ARGS "mode:=${m}"
+      TIMEOUT 240
+      ENV ROS_DOMAIN_ID=73 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST)
+  endforeach()
+endif()
 
-## Generate added messages and services with any dependencies listed here
-generate_messages(
-  DEPENDENCIES
-  std_msgs
-)
-
-################################################
-## Declare ROS dynamic reconfigure parameters ##
-################################################
-
-## To declare and build dynamic reconfigure parameters within this
-## package, follow these steps:
-## * In the file package.xml:
-##   * add a build_depend and a exec_depend tag for "dynamic_reconfigure"
-## * In this file (CMakeLists.txt):
-##   * add "dynamic_reconfigure" to
-##     find_package(catkin REQUIRED COMPONENTS ...)
-##   * uncomment the "generate_dynamic_reconfigure_options" section below
-##     and list every .cfg file to be processed
-
-## Generate dynamic reconfigure parameters in the 'cfg' folder
-# generate_dynamic_reconfigure_options(
-#   cfg/DynReconf1.cfg
-#   cfg/DynReconf2.cfg
-# )
-
-###################################
-## catkin specific configuration ##
-###################################
-## The catkin_package macro generates cmake config files for your package
-## Declare things to be passed to dependent projects
-## INCLUDE_DIRS: uncomment this if your package contains header files
-## LIBRARIES: libraries you create in this project that dependent projects also need
-## CATKIN_DEPENDS: catkin_packages dependent projects also need
-## DEPENDS: system dependencies of this project that dependent projects also need
-catkin_package(
-#  INCLUDE_DIRS include
-#  LIBRARIES franka_tminplan
-CATKIN_DEPENDS roscpp std_msgs message_runtime moveit_core moveit_ros_planning_interface
-DEPENDS EIGEN3
-)
-
-###########
-## Build ##
-###########
-
-## Specify additional locations of header files
-## Your package locations should be listed before other locations
-include_directories(
-# include
-  ${catkin_INCLUDE_DIRS}
-  ${Boost_INCLUDE_DIRS} 
-  ${EIGEN3_INCLUDE_DIRS}
-)
-
-## Declare a C++ library
-# add_library(${PROJECT_NAME}
-#   src/${PROJECT_NAME}/franka_coord.cpp
-# )
-
-## Add cmake target dependencies of the library
-## as an example, code may need to be generated before libraries
-## either from message generation or dynamic reconfigure
-# add_dependencies(${PROJECT_NAME} ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
-
-## Declare a C++ executable
-## With catkin_make all packages are built within a single CMake context
-## The recommended prefix ensures that target names across packages don't collide
-# add_executable(${PROJECT_NAME}_node src/franka_coord_node.cpp)
-
-## Rename C++ executable without prefix
-## The above recommended prefix causes long target names, the following renames the
-## target back to the shorter version for ease of user use
-## e.g. "rosrun someones_pkg node" instead of "rosrun someones_pkg someones_pkg_node"
-# set_target_properties(${PROJECT_NAME}_node PROPERTIES OUTPUT_NAME node PREFIX "")
-
-## Add cmake target dependencies of the executable
-## same as for the library above
-# add_dependencies(${PROJECT_NAME}_node ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
-
-## Specify libraries to link a library or executable target against
-# target_link_libraries(${PROJECT_NAME}_node
-#   ${catkin_LIBRARIES}
-# )
-
-add_library(motion_generation src/motion_generation.cpp)
-
-
-set(EXECUTABLES 
-control_offline
-control_online
-control_offline_rm_r1
-control_online_rm_r1
-
-coord_offline_two_simu
-coord_offline_two_rm
-coord_offline_all
-coord_online_two_simu
-coord_online_two_rm
-coord_online_all
-
-give_goal_nr
-
-read_state_r1
-read_state_simu
-)
-
-foreach(executable ${EXECUTABLES})
-  add_executable(${PROJECT_NAME}_${executable}
-    src/${executable}.cpp
-  )
-  set_target_properties(${PROJECT_NAME}_${executable} PROPERTIES OUTPUT_NAME ${executable})
-  target_link_libraries(${PROJECT_NAME}_${executable} PUBLIC
-    
-    ${Franka_LIBRARIES}
-    ${catkin_LIBRARIES}
-    motion_generation    
-  )
-
-endforeach()
-
-#############
-## Install ##
-#############
-
-# all install targets should use catkin DESTINATION variables
-# See http://ros.org/doc/api/catkin/html/adv_user_guide/variables.html
-
-## Mark executable scripts (Python etc.) for installation
-## in contrast to setup.py, you can choose the destination
-# install(PROGRAMS
-#   scripts/my_python_script
-#   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
-# )
-
-## Mark executables for installation
-## See http://docs.ros.org/melodic/api/catkin/html/howto/format1/building_executables.html
-# install(TARGETS ${PROJECT_NAME}_node
-#   RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
-# )
-
-## Mark libraries for installation
-## See http://docs.ros.org/melodic/api/catkin/html/howto/format1/building_libraries.html
-# install(TARGETS ${PROJECT_NAME}
-#   ARCHIVE DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
-#   LIBRARY DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
-#   RUNTIME DESTINATION ${CATKIN_GLOBAL_BIN_DESTINATION}
-# )
-
-## Mark cpp header files for installation
-# install(DIRECTORY include/${PROJECT_NAME}/
-#   DESTINATION ${CATKIN_PACKAGE_INCLUDE_DESTINATION}
-#   FILES_MATCHING PATTERN "*.h"
-#   PATTERN ".svn" EXCLUDE
-# )
-
-## Mark other files for installation (e.g. launch and bag files, etc.)
-# install(FILES
-#   # myfile1
-#   # myfile2
-#   DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}
-# )
-
-#############
-## Testing ##
-#############
-
-## Add gtest based cpp test target and link libraries
-# catkin_add_gtest(${PROJECT_NAME}-test test/test_franka_coord.cpp)
-# if(TARGET ${PROJECT_NAME}-test)
-#   target_link_libraries(${PROJECT_NAME}-test ${PROJECT_NAME})
-# endif()
-
-## Add folders to be run by python nosetests
-# catkin_add_nosetests(test)
+ament_package()

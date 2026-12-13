@@ -8,7 +8,59 @@ Multiple robot arms work in a shared workspace. A target is assigned to each rob
 (3) online replanning: updating temporary goals according to current motion state.
 
 
-## Instruction
+## ROS 2 Jazzy (simulation)
+
+The `ros2-jazzy` branch ports the simulation path to ROS 2 Jazzy (Ubuntu 24.04). The ROS 1 code is on `main`
+(tag `ros1-final`); the real-robot (`_rm_`, libfranka) nodes are not ported yet.
+
+### Build
+```bash
+mkdir -p ~/franka_coord_ws/src && ln -s <path-to>/multi_arm_coordination ~/franka_coord_ws/src/
+cd ~/franka_coord_ws && rosdep install --from-paths src --ignore-src -y
+colcon build --symlink-install && source install/setup.bash
+```
+
+### Run
+```bash
+ros2 launch franka_coord sim.launch.py mode:=offline robot_num:=3 goals:='[6,9,10]'
+ros2 launch franka_coord sim.launch.py mode:=online  robot_num:=2 goals:='[6,9]'
+ros2 launch franka_coord sim.launch.py mode:=offline rviz:=false    # headless
+ros2 launch franka_coord sim.launch.py mode:=online robot_num:=7 loop:=true            # cycle forever
+ros2 launch franka_coord sim.launch.py mode:=offline loop:=true cycles:=3 hold_time:=1  # 3 cycles
+ros2 launch franka_coord sim.launch.py mode:=online robot_num:=7 loop:=true route:=tour cycles:=1  # one long turn
+```
+One `robot_num` drives every node. `goals` are indices into the goal table in
+`include/franka_coord/goal_table.hpp` (default: the pattern 6, 9, 10, 4 repeated, e.g. `[6,9,10]`).
+With `loop:=true` the robots keep cycling goals -> home -> goals ..., and every round is re-coordinated
+from the robots' current states; `cycles:=0` (default) loops forever. `route:=tour` makes each turn longer:
+every robot visits four goals (the default pattern shifted one place per stop) before going home, i.e.
+five re-coordinated rounds per cycle; `route:='[[6,9],[9,6]]'` gives explicit stops (one goal per robot each). `speed_factor:=0.02` makes every
+move about 2.5x slower. RViz shows each arm, the closest points between arms with
+their clearance (red below the collision margin), end-effector trails and goals; `/coord_viz/min_distance`
+publishes the real collision-mesh clearance, the same geometry the coordinators check. For the multi-terminal workflow use
+`viz.launch.py`, `control_{offline,online}.launch.py`, `coord_{offline,online}.launch.py` and
+`give_goals.launch.py` with the same `robot_num`.
+
+### Test
+```bash
+colcon test --packages-select franka_coord --ctest-args -j1 && colcon test-result --verbose
+```
+
+### Changes vs the ROS 1 code
+- Collision checking uses the Panda's real collision meshes (MoveIt + FCL, gripper included) with a clearance
+  margin (`collision_margin:=0.03` m). The original modelled each arm as a line through the link origins with a
+  0.09 m radius and no gripper, so the real arms could touch (measured: 0.2 cm clearance). Now: >= 3.7 cm offline,
+  >= 1.3 cm online (the online scheme is heuristic: the waiting robot re-plans its path while moving).
+- Online re-planning no longer diverges when a temporary goal is raised while the robot is moving (a joint could
+  spin off to hundreds of radians); steps that break the velocity/acceleration limits fall back to a bounded step.
+- Real-time playback (the ROS 1 controllers ran 10x faster than the delays the coordinator computed), sub-second start times.
+- Correct segment-segment distance (the old routine missed collisions and produced NaN), full-range delay search,
+  online robots park one sample before the first colliding sample, blocked pairs are reported instead of hanging.
+- Known limitations: `offline_replanning_mode:=2` behaves like mode 1 (slow-down was never wired up in the source);
+  online priority cycles between 3+ robots can deadlock. Goal 7/8 next to goal 1/2/3/4/9 on the robot to its
+  right blocks (the arms intersect at the goal).
+
+## Instruction (ROS 1)
 ### 1. Run the program in simulation
 
 Open up four terminals and run the following commands.

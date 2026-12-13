@@ -1,0 +1,6 @@
+build/
+install/
+log/
+recordings/
+__pycache__/
+*.pyc

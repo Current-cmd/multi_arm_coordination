@@ -5,20 +5,21 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <eigen3/Eigen/Core>
-#include <sstream>
-#include <iostream>
-#include <fstream>
+#include <Eigen/Core>
 
+// FRANKA_COORD_WITH_LIBFRANKA changes this class's layout. It must only ever be set as a PUBLIC
+// compile definition on the motion_generation CMake target (never #defined in a source file).
+#ifdef FRANKA_COORD_WITH_LIBFRANKA
+#include <fstream>
 #include <franka/control_types.h>
 #include <franka/duration.h>
 #include <franka/robot.h>
 #include <franka/robot_state.h>
 #include <franka/log.h>
 #include <franka/exception.h>
-
 #include <sensor_msgs/JointState.h>
 #include "ros/ros.h"
+#endif
 
 
 
@@ -32,10 +33,8 @@ public:
   using Vector7i = Eigen::Matrix<int, 7, 1, Eigen::ColMajor>;
 
   MotionGeneration(double speed_factor, std::array<double, 7> q_0, std::array<double, 7> q_f, std::array<double, 7> dq_0);
-  franka::JointPositions operator()(const franka::RobotState& robot_state, franka::Duration period);
 
   void ReInitialize(double speed_factor, std::array<double, 7> q_f, double slowfactor);
-  void ReInitialize2(ros::Publisher pub, double speed_factor, std::array<double, 7> q_f, double slowfactor);
   void ReInitialize3(double speed_factor, std::array<double, 7> q_0, std::array<double, 7> q_f, std::array<double, 7> dq_0);
 
   bool calculateTminTraj();
@@ -44,15 +43,19 @@ public:
   bool generateMotion(double sample_time);
   bool generateMotionOnline(double sample_time);
   void motionInitialize();
-  void publishState(franka::RobotState robot_state);
 
+#ifdef FRANKA_COORD_WITH_LIBFRANKA
+  franka::JointPositions operator()(const franka::RobotState& robot_state, franka::Duration period);
+  void ReInitialize2(ros::Publisher pub, double speed_factor, std::array<double, 7> q_f, double slowfactor);
+  void publishState(franka::RobotState robot_state);
   franka::JointPositions controlOffline(const franka::RobotState& robot_state,franka::Duration period);
   franka::JointPositions controlOnline(const franka::RobotState& robot_state,franka::Duration period);
+#endif
 
 
 
   /* Trajectory parameter: vm1,...vm7,tf */
-  std::array<double, 8> traj_para;
+  std::array<double, 8> traj_para{};
   std::array<double, 7> q_current;
   std::array<double, 7> dq_current;
 
@@ -73,11 +76,11 @@ private:
   
   Vector7d dq_0_;
   Vector7d q_goal_;
-  Vector7d q_0_;      // used to simulate start point 
-  Vector7d q_start_;  // real start point
-  Vector7d q_delta_; 
-  Vector7d sign_q_;
-  Vector7d sign_dq_;
+  Vector7d q_0_ = Vector7d::Zero();      // used to simulate start point 
+  Vector7d q_start_ = Vector7d::Zero();  // real start point
+  Vector7d q_delta_ = Vector7d::Zero(); 
+  Vector7d sign_q_ = Vector7d::Zero();
+  Vector7d sign_dq_ = Vector7d::Zero();
 
   Vector7d ddq_;
   Vector7d dq_m_;
@@ -106,8 +109,11 @@ private:
   double time_ = 0.0;
   double time_total_ = 0.0;
 
+#ifdef FRANKA_COORD_WITH_LIBFRANKA
   ros::Publisher state_pub;
   sensor_msgs::JointState states;
+  std::ofstream motiondataq, motiondatadq, motiondatat;
+#endif
   
 
 };

@@ -16,5 +16,6 @@ float64 slowfactor1
 float64 slowfactor2
 bool prior1
 bool prior2
+bool blocked
 ---
 bool received

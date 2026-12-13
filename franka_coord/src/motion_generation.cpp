@@ -1,14 +1,8 @@
 // Copyright (c) 2017 Franka Emika GmbH
 // Use of this source code is governed by the Apache-2.0 license, see LICENSE
-#include "motion_generation.h"
+#include "franka_coord/motion_generation.hpp"
 
-std::ofstream motiondataq;
-std::ofstream motiondatadq;
-std::ofstream motiondatat;
-
-
-
-int determineSign(double num)
+static int determineSign(double num)
   {    
     if(num > 0){
       return 1;
@@ -19,13 +13,6 @@ int determineSign(double num)
 
 MotionGeneration::MotionGeneration(double speed_factor, std::array<double, 7> q_0, std::array<double, 7> q_f, std::array<double, 7> dq_0)
 {
-  motiondataq.open ("/home/frankanuc03/Documents/Coordination/data_real_q1.txt");
-  motiondatadq.open ("/home/frankanuc03/Documents/Coordination/data_real_dq1.txt");
-  motiondatat.open ("/home/frankanuc03/Documents/Coordination/datat.txt");
-  
-  states.position.resize(7);
-  states.velocity.resize(7);
-
   dq_max = speed_factor * dq_max_con;
   ddq_max = speed_factor * ddq_max_con;
 
@@ -62,24 +49,9 @@ void MotionGeneration::ReInitialize(double speed_factor, std::array<double, 7> q
   }
 }
 
-void MotionGeneration::ReInitialize2(ros::Publisher pub, double speed_factor, std::array<double, 7> q_f, double slowfactor)
-{
-  state_pub = pub;
-
-  dq_max = speed_factor * dq_max_con;
-  ddq_max = speed_factor * ddq_max_con;
-  // slow_factor = slowfactor;
-
-  for (size_t i = 0; i < 7; i++) {
-    q_goal_[i] = q_f[i];           //v0
-  }
-}
-
 void MotionGeneration::ReInitialize3(double speed_factor, std::array<double, 7> q_0, std::array<double, 7> q_f, std::array<double, 7> dq_0)
 {
-  states.position.resize(7);
-  states.velocity.resize(7);
-
+  time_ = 0.0;
   dq_max = speed_factor * dq_max_con;
   ddq_max = speed_factor * ddq_max_con;
 
@@ -283,23 +255,26 @@ bool MotionGeneration::generateMotion(double sample_time) {
   return motion_finished;
 }
 
-bool MotionGeneration::generateMotionOnline(double sample_time) { 
-    
-  time_ = 0;
-  
-  if (time_ == 0.0) {
-    for (size_t i = 0; i < 7; i++) {
-      q_start_[i] = q_current[i];
-      q_delta_[i] = std::abs(q_goal_[i] - q_start_[i]);     //qc value
-      sign_q_[i] = determineSign(q_goal_[i] - q_start_[i]); //qc sign
-
-      sign_dq_[i] = determineSign(dq_current[i]);
-      dq_0_[i] = sign_dq_[i]*sign_q_[i] * std::abs(dq_current[i]);
-      
-    }
-   
-    calculateTminTraj();
+bool MotionGeneration::generateMotionOnline(double sample_time) {
+  // Measured velocity is a finite difference of commanded positions; cap it at the joint limits so
+  // a single bad step cannot feed back into ever larger replans (ROS 1 diverged here).
+  for (size_t i = 0; i < 7; i++) {
+    dq_current[i] = std::max(-dq_max[i], std::min(dq_max[i], dq_current[i]));
   }
+  const std::array<double, 7> q_prev = q_current;
+  const std::array<double, 7> dq_prev = dq_current;
+
+  // Original online replanning: time-optimal synchronized profile from the current state.
+  time_ = 0;
+  for (size_t i = 0; i < 7; i++) {
+    q_start_[i] = q_current[i];
+    q_delta_[i] = std::abs(q_goal_[i] - q_start_[i]);     //qc value
+    sign_q_[i] = determineSign(q_goal_[i] - q_start_[i]); //qc sign
+
+    sign_dq_[i] = determineSign(dq_current[i]);
+    dq_0_[i] = sign_dq_[i]*sign_q_[i] * std::abs(dq_current[i]);
+  }
+  calculateTminTraj();
 
   Vector7d delta_q_d;
   time_ += sample_time;
@@ -307,176 +282,41 @@ bool MotionGeneration::generateMotionOnline(double sample_time) {
 
   std::array<double, 7> joint_positions;
   Eigen::VectorXd::Map(&joint_positions[0], 7) = (q_start_ + delta_q_d);
+
+  // The closed-form profile has no case for "cannot stop before the goal" (e.g. a temporary goal
+  // raised by a small step while moving fast) and then yields steps that violate the velocity /
+  // acceleration limits or are not finite. Detect that and take a bounded tracking step instead.
+  bool valid = true;
+  for (size_t i = 0; i < 7 && valid; i++) {
+    const double v = (joint_positions[i] - q_prev[i]) / sample_time;
+    valid = std::isfinite(joint_positions[i]) &&
+            std::abs(v) <= 1.05 * dq_max[i] + 1e-9 &&
+            std::abs(v - dq_prev[i]) <= 1.5 * ddq_max[i] * sample_time + 1e-9;
+  }
+  if (!valid) {
+    motion_finished = true;
+    for (size_t i = 0; i < 7; i++) {
+      const double e = q_goal_[i] - q_prev[i];
+      // Brake-aware target speed towards the goal, reached with bounded acceleration.
+      const double v_des = (e >= 0 ? 1.0 : -1.0) * std::min(dq_max[i], std::sqrt(2.0 * ddq_max[i] * std::abs(e)));
+      const double dv = std::max(-ddq_max[i] * sample_time, std::min(ddq_max[i] * sample_time, v_des - dq_prev[i]));
+      double step = (dq_prev[i] + dv) * sample_time;
+      if (std::abs(e) < 1e-9 || (step * e > 0 && std::abs(step) >= std::abs(e))) {
+        step = e;  // arrive
+      } else {
+        motion_finished = false;
+      }
+      joint_positions[i] = q_prev[i] + step;
+    }
+  }
+
   for (size_t i = 0; i < 7; i++)
   {
-    dq_current[i] = (joint_positions[i] - q_current[i]) / sample_time;
+    dq_current[i] = (joint_positions[i] - q_prev[i]) / sample_time;
   }
   q_current = joint_positions;
 
   if (motion_finished) {time_ = 0;}
 
   return motion_finished;
-}
-
-
-
-void MotionGeneration::publishState(franka::RobotState robot_state) {
-  for (size_t i = 0; i < 7; i++) {
-      states.position[i] = robot_state.q_d[i];
-      states.velocity[i] = robot_state.dq_d[i];
-  }
-  state_pub.publish(states);
-}
-
-
-franka::JointPositions MotionGeneration::controlOffline(const franka::RobotState& robot_state,franka::Duration period) {
-
-  time_ += period.toSec();
-  if (time_ == 0.0) 
-  {
-    dq_0_ = Vector7d(robot_state.dq_d.data());
-    q_start_ = Vector7d(robot_state.q_d.data());
-    for (size_t i = 0; i < 7; i++) {
-      q_delta_[i] = std::abs(q_goal_[i] - q_start_[i]);     //qc
-      sign_q_[i] = determineSign(q_goal_[i] - q_start_[i]);
-    }
-
-    calculateTminTraj();
-    proportionalSlowTraj(slow_factor);  
-  }
-
-  Vector7d delta_q_d;
-  motion_finished = calculateDesiredValues(time_, &delta_q_d);
-  if (motion_finished) {time_ = 0;}
-
-  std::array<double, 7> joint_positions;
-  Eigen::VectorXd::Map(&joint_positions[0], 7) = (q_start_ + delta_q_d);
-
-  // franka::JointPositions output(joint_positions);
-  // output.motion_finished = motion_finished;
-  
-  return joint_positions;
-}
-
-franka::JointPositions MotionGeneration::controlOnline(const franka::RobotState& robot_state,franka::Duration period) {
-
-  publishState(robot_state);
-  
-  // if (time_ > 5)
-  {
-    time_ = 0;
-  }
-
-  
-  if (time_total_ == 0.0) 
-  {    
-    dq_0_ = Vector7d(robot_state.dq_d.data());
-    q_start_ = Vector7d(robot_state.q_d.data());
-    for (size_t i = 0; i < 7; i++) {
-      q_delta_[i] = std::abs(q_goal_[i] - q_start_[i]);     //qc
-      sign_q_[i] = determineSign(q_goal_[i] - q_start_[i]);
-
-      sign_dq_[i] = determineSign(dq_0_[i]);
-      dq_0_[i] = sign_dq_[i]*sign_q_[i] * std::abs(dq_0_[i]);
-    }
-
-    calculateTminTraj();
-  }
-
-  if ((time_total_ != 0) && (time_ == 0.0)) 
-  {        
-    for (size_t i = 0; i < 7; i++) {
-      q_start_[i] = q_current[i];
-      q_delta_[i] = std::abs(q_goal_[i] - q_start_[i]);     //qc value
-      sign_q_[i] = determineSign(q_goal_[i] - q_start_[i]); //qc sign
-
-      sign_dq_[i] = determineSign(dq_current[i]);
-      dq_0_[i] = sign_dq_[i]*sign_q_[i] * std::abs(dq_current[i]);
-      
-    }
-
-    calculateTminTraj();
-  }
-
-  motiondataq << robot_state.q_d[0] << " "
-              << robot_state.q_d[1] << " "
-              << robot_state.q_d[2] << " "
-              << robot_state.q_d[3] << " "
-              << robot_state.q_d[4] << " "
-              << robot_state.q_d[5] << " "
-              << robot_state.q_d[6] << " "
-              << std::endl;
-  motiondatadq <<robot_state.dq_d[0] << " "
-              << robot_state.dq_d[1] << " "
-              << robot_state.dq_d[2] << " "
-              << robot_state.dq_d[3] << " "
-              << robot_state.dq_d[4] << " "
-              << robot_state.dq_d[5] << " "
-              << robot_state.dq_d[6] << " "
-              << std::endl;
-  motiondatat << time_total_ << " " << time_ << std::endl;
-
-  time_ += period.toSec();
-  time_total_ += period.toSec();
-
-  Vector7d delta_q_d;
-  motion_finished = calculateDesiredValues(time_, &delta_q_d);
-  if (motion_finished) {
-    time_ = 0;
-    time_total_ = 0;
-
-    motiondataq.close();
-    motiondatadq.close();
-  }
-
-  std::array<double, 7> joint_positions;
-  Eigen::VectorXd::Map(&joint_positions[0], 7) = (q_start_ + delta_q_d);
-
-  for (size_t i = 0; i < 7; i++)
-  {
-    dq_current[i] = (joint_positions[i] - q_current[i]) / period.toSec();
-    q_current[i] = joint_positions[i];
-  }  
-  // motiondataq << joint_positions[0] << " "
-  //             << joint_positions[1] << " "
-  //             << joint_positions[2] << " "
-  //             << joint_positions[3] << " "
-  //             << joint_positions[4] << " "
-  //             << joint_positions[5] << " "
-  //             << joint_positions[6] << " "
-  //             << std::endl;
-  // motiondatadq <<dq_current[0] << " "
-  //             << dq_current[1] << " "
-  //             << dq_current[2] << " "
-  //             << dq_current[3] << " "
-  //             << dq_current[4] << " "
-  //             << dq_current[5] << " "
-  //             << dq_current[6] << " "
-  //             << std::endl;
-  // motiondatat << time_total_ << " " << time_ << std::endl;
-
-  // franka::JointPositions output(joint_positions);
-  // output.motion_finished = motion_finished;
-  
-  return joint_positions;
-}
-
-franka::JointPositions MotionGeneration::operator()(const franka::RobotState& robot_state,franka::Duration period) {
-  
-  // joint_positions = controlOnline(robot_state, period);
-  
-  if (control_mode == 1)
-  {
-      franka::JointPositions output(controlOffline(robot_state, period));
-      output.motion_finished = motion_finished;
-      return output;
-  }
-  if (control_mode == 2)
-  {
-      franka::JointPositions output(controlOnline(robot_state, period));
-      output.motion_finished = motion_finished;
-      return output;
-  }
-  
-  
 }
