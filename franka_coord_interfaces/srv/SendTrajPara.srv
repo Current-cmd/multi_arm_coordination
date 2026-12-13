@@ -5,6 +5,6 @@ float64[7] dqinit
 float64[8] trajpara
 float64 speedfactor
 float64 slowfactor
-time starttime
+builtin_interfaces/Time starttime
 ---
 bool received
