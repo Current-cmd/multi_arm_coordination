@@ -7,11 +7,34 @@ Multiple robot arms work in a shared workspace. A target is assigned to each rob
 (2) offline replanning: delaying;
 (3) online replanning: updating temporary goals according to current motion state.
 
+## Demo
+
+Seven Panda arms in a row, online re-planning, one full `route:=tour` turn: every robot visits four goals and
+returns home (five re-coordinated rounds, about 2 minutes in real time; the GIF plays at 6x speed).
+
+![7-robot online coordination, one tour turn (6x speed)](docs/media/demo_7robots_tour.gif)
+
+| Neighbouring arms working close together (clearance 2.8 cm) | Mid-tour, side view with end-effector trails |
+|---|---|
+| ![Front view of the seven arms](docs/media/seven_robots_front.jpg) | ![Side view of the seven arms mid-tour](docs/media/seven_robots_tour.jpg) |
+
+RViz shows each arm, the closest points between neighbouring arms with their clearance (red below the
+collision margin), the end-effector trails, the goals (spheres) and each robot's status. Recorded with
+`tools/record_turn.sh`:
+
+```bash
+ros2 launch franka_coord sim.launch.py mode:=online robot_num:=7 loop:=true route:=tour cycles:=1 rviz_fullscreen:=true
+```
+
+CPU, GPU and temperatures during that run (GTX 1060 laptop, 12 threads), from `tools/sysmon.py` and
+`tools/plot_sysmon.py`; dotted lines mark the start of each round:
+
+![CPU/GPU usage and temperatures during the 7-robot turn](docs/media/sysmon_7robots.png)
 
 ## ROS 2 Jazzy (simulation)
 
-The `ros2-jazzy` branch ports the simulation path to ROS 2 Jazzy (Ubuntu 24.04). The ROS 1 code is on `main`
-(tag `ros1-final`); the real-robot (`_rm_`, libfranka) nodes are not ported yet.
+The simulation path runs on ROS 2 Jazzy (Ubuntu 24.04). The last ROS 1 (catkin) version is tagged `ros1-final`;
+the real-robot (`_rm_`, libfranka) nodes are not ported yet.
 
 ### Build
 ```bash
